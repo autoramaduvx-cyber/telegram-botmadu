@@ -1,0 +1,176 @@
+from telegram import Update, ReplyKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
+import pandas as pd
+from datetime import datetime
+import os
+import asyncio
+from flask import Flask
+from threading import Thread
+
+# ===== CONFIGURAÇÃO =====
+TOKEN = os.environ.get('TOKEN')  # Use Secrets do Replit
+ARQUIVO_CLIENTES = "clientes.csv"
+MEU_CHAT_ID = 123456789  # Seu chat_id como administrador
+CHAVE_PIX = "autoramaduvx@gmail.com"
+
+# Livros configuráveis: título -> links de compra e degustação
+LIVROS = {
+    "Predestinados: Ecos da Vingança": {
+        "compra": "https://link-do-livro.com",
+        "degustacao": "https://link-degustacao.com"
+    },
+    "Outro Livro Exemplo": {
+        "compra": "https://link-do-outro-livro.com",
+        "degustacao": "https://link-degustacao-outro.com"
+    }
+}
+
+# Cria CSV se não existir
+if not os.path.exists(ARQUIVO_CLIENTES):
+    df = pd.DataFrame(columns=["Nome", "ChatID", "Livro", "Data", "Comprovante", "Status"])
+    df.to_csv(ARQUIVO_CLIENTES, index=False)
+
+# ===== Flask para keep_alive =====
+flask_app = Flask('')
+
+@flask_app.route('/')
+def home():
+    return "Bot rodando!"
+
+def run():
+    flask_app.run(host='0.0.0.0', port=8080)
+
+def keep_alive():
+    t = Thread(target=run)
+    t.start()
+
+# ===== /start =====
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    teclado = []
+    for livro in LIVROS.keys():
+        teclado.append([livro, f"{livro} - Degustação"])
+    reply_markup = ReplyKeyboardMarkup(teclado, resize_keyboard=True)
+    await update.message.reply_text(
+        "Olá! 💞 Bem-vindo(a) à central de atendimento da autora Madu.\nEscolha uma opção abaixo:",
+        reply_markup=reply_markup
+    )
+
+# ===== /confirm_payment (admin) =====
+async def confirm_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MEU_CHAT_ID:
+        await update.message.reply_text("Você não tem permissão para usar este comando.")
+        return
+
+    if len(context.args) != 1:
+        await update.message.reply_text("Uso correto: /confirm_payment <ChatID>")
+        return
+
+    chat_id = context.args[0]
+    df = pd.read_csv(ARQUIVO_CLIENTES, dtype={"ChatID": str})
+    if chat_id in df["ChatID"].values:
+        idx = df.index[df["ChatID"] == chat_id][0]
+        df.at[idx, "Status"] = "Confirmado"
+        df.to_csv(ARQUIVO_CLIENTES, index=False)
+        await update.message.reply_text(f"Pagamento confirmado para ChatID {chat_id}")
+    else:
+        await update.message.reply_text("ChatID não encontrado no registro.")
+
+# ===== /view_pending (admin) =====
+async def view_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != MEU_CHAT_ID:
+        await update.message.reply_text("Você não tem permissão para usar este comando.")
+        return
+
+    df = pd.read_csv(ARQUIVO_CLIENTES)
+    pendentes = df[df["Status"] == "Pendente"]
+    
+    if pendentes.empty:
+        await update.message.reply_text("Não há pagamentos pendentes.")
+    else:
+        msg = "Pagamentos pendentes:\n"
+        for idx, row in pendentes.iterrows():
+            msg += f"{row['Nome']} - {row['ChatID']} - {row['Livro']}\n"
+        await update.message.reply_text(msg)
+
+# ===== Manipulação de mensagens =====
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    nome = update.message.from_user.first_name
+    chat_id = update.effective_chat.id
+
+    # Compra do livro
+    if text in LIVROS:
+        await update.message.reply_text(
+            f"Perfeito, {nome}! 💳 O pagamento é via PIX: {CHAVE_PIX}\n"
+            "Por favor, envie o comprovante do pagamento 📸 e aguarde a confirmação para receber o link do livro completo."
+        )
+        context.user_data["livro"] = text
+
+    # Degustação
+    elif text.endswith(" - Degustação"):
+        livro_nome = text.replace(" - Degustação", "")
+        if livro_nome in LIVROS:
+            link = LIVROS[livro_nome]["degustacao"]
+            await update.message.reply_text(
+                f"Link da degustação do livro \"{livro_nome}\": {link}"
+            )
+
+    # Recebimento de comprovante
+    elif update.message.photo:
+        livro = context.user_data.get("livro", "Não informado")
+        data = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        file_id = update.message.photo[-1].file_id
+
+        df = pd.read_csv(ARQUIVO_CLIENTES, dtype={"ChatID": str})
+        df = pd.concat([df, pd.DataFrame([{
+            "Nome": nome,
+            "ChatID": str(chat_id),
+            "Livro": livro,
+            "Data": data,
+            "Comprovante": file_id,
+            "Status": "Pendente"
+        }])], ignore_index=True)
+        df.to_csv(ARQUIVO_CLIENTES, index=False)
+
+        await update.message.reply_text(
+            f"Compra registrada, {nome}! 💌 Assim que sua compra for confirmada, você receberá o link do livro completo."
+        )
+
+    else:
+        await update.message.reply_text(
+            "Por favor, selecione uma opção usando o menu ou envie o comprovante do pagamento."
+        )
+
+# ===== Loop para enviar livros confirmados =====
+async def verificar_confirmados(app):
+    await asyncio.sleep(5)
+    while True:
+        if os.path.exists(ARQUIVO_CLIENTES):
+            df = pd.read_csv(ARQUIVO_CLIENTES, dtype={"ChatID": str})
+            for idx, row in df.iterrows():
+                if row["Status"] == "Confirmado" and row["Livro"] in LIVROS:
+                    try:
+                        link = LIVROS[row["Livro"]]["compra"]
+                        await app.bot.send_message(
+                            chat_id=int(row["ChatID"]),
+                            text=f"Parabéns, {row['Nome']}! 💌 Aqui está o link do seu livro: {link}"
+                        )
+                        df.at[idx, "Status"] = "Enviado"
+                    except Exception as e:
+                        print(f"Erro ao enviar para {row['Nome']}: {e}")
+            df.to_csv(ARQUIVO_CLIENTES, index=False)
+        await asyncio.sleep(30)
+
+# ===== Inicialização =====
+keep_alive()  # mantém o bot online no Replit
+
+app = ApplicationBuilder().token(TOKEN).build()
+app.add_handler(CommandHandler("start", start))
+app.add_handler(CommandHandler("confirm_payment", confirm_payment))
+app.add_handler(CommandHandler("view_pending", view_pending))
+app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, handle_message))
+
+asyncio.create_task(verificar_confirmados(app))
+
+print("Bot rodando...")
+app.run_polling()
